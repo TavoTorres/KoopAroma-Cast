@@ -1,4 +1,5 @@
-namname: Compilar KoopAromaCast (.wuhb para Aroma)
+
+name: Compilar KoopAromaCast (.wuhb para Aroma)
 
 on:
   push:
