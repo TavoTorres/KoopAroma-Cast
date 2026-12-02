@@ -1,4 +1,3 @@
-
 name: Compilar KoopAromaCast (.wuhb para Aroma)
 
 on:
@@ -18,10 +17,6 @@ jobs:
     steps:
       - name: Descargar código fuente
         uses: actions/checkout@v4
-
-      - name: Instalar librerías base de Wii U (WUT + SDL2 + SDL2_ttf)
-        run: |
-          dkp-pacman -Syu --needed --noconfirm wiiu-dev wiiu-sdl2 wiiu-sdl2_image wiiu-sdl2_ttf ppc-zlib
 
       - name: Restaurar caché de FFmpeg-wiiu
         id: cache-ffmpeg
