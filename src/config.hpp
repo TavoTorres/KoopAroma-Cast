@@ -19,7 +19,7 @@ enum class AspectFit {
 struct AppConfig {
   static constexpr const char* kAppName = "KoopAroma Cast";
   static constexpr const char* kVersion = "1.0.0";
-  static constexpr const char* kAuthor = "TavoTorres";
+  static constexpr const char* kAuthor = "WiiUDev";
   static constexpr const char* kDlnaFriendlyName = "Wii U Sala (KoopAroma Cast)";
   static constexpr const char* kDeviceUuid = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
 
