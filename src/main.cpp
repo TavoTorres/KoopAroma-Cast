@@ -50,9 +50,11 @@ int main(int /*argc*/, char** /*argv*/) {
   bool paused = false;
   bool hasActiveFrame = false;
   uint64_t lastJpegSeq = 0;
+  aromacast::FrameSnapshot frame;
   uint64_t lastYuvSeq = 0;
   uint64_t lastDlnaUriRev = 0;
   uint64_t lastDlnaCmdRev = 0;
+  aromacast::YuvFrameSnapshot yuv;
   uint32_t tickCounter = 0;
 
   VPADStatus vpad{};
@@ -109,7 +111,7 @@ int main(int /*argc*/, char** /*argv*/) {
       }
       if (vpad.trigger & VPAD_BUTTON_B) {
         castServer.stopMjpegPull();
-        mediaPlayer.stop();
+        if (mediaPlayer.isActive()) mediaPlayer.stop();
         renderer.clearFrame();
         hasActiveFrame = false;
         paused = false;
@@ -137,27 +139,32 @@ int main(int /*argc*/, char** /*argv*/) {
     }
 
     if (!paused) {
-      aromacast::FrameSnapshot frame;
       if (castServer.popLatestFrame(frame, lastJpegSeq)) {
         lastJpegSeq = frame.sequence;
-        mediaPlayer.stop();
+        if (mediaPlayer.isActive()) mediaPlayer.stop();
         if (renderer.uploadJpegFrame(frame.jpegData)) {
           hasActiveFrame = true;
         }
       }
     }
 
-    aromacast::YuvFrameSnapshot yuv;
     if (mediaPlayer.popLatestYuvFrame(yuv, lastYuvSeq)) {
       lastYuvSeq = yuv.sequence;
-      if (renderer.uploadYuvFrame(
-              yuv.width, yuv.height, yuv.yPlane.data(), yuv.uPlane.data(), yuv.vPlane.data())) {
+      bool uploaded = false;
+      if (yuv.format == aromacast::VideoPixelFormat::Nv12) {
+        uploaded = renderer.uploadNv12Frame(
+            yuv.width, yuv.height, yuv.yPlane.data(), yuv.uPlane.data());
+      } else {
+        uploaded = renderer.uploadYuvFrame(
+            yuv.width, yuv.height, yuv.yPlane.data(), yuv.uPlane.data(), yuv.vPlane.data());
+      }
+      if (uploaded) {
         hasActiveFrame = true;
       }
     }
 
     const auto avMetrics = mediaPlayer.getMetrics();
-    if (avMetrics.active) {
+    if (avMetrics.active && (tickCounter % 30) == 0) {
       dlnaRenderer.updatePlaybackClock(avMetrics.elapsedSec, avMetrics.durationSec);
     }
 
@@ -176,7 +183,7 @@ int main(int /*argc*/, char** /*argv*/) {
           << "  |  Vol " << dlnaState.volume << "%"
           << "  |  Rot " << renderer.rotationDegrees()
           << "  |  " << renderer.aspectLabel()
-          << "  |  B: Detener";
+          << "  |  Y: Ocultar HUD  |  B: Detener";
       renderer.renderFrame(showHud, hud.str());
     } else {
       renderer.renderStandby(

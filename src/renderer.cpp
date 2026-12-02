@@ -54,6 +54,7 @@ bool VideoRenderer::init() {
       SDL_WINDOW_SHOWN);
   if (!window_) return false;
 
+  SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
   renderer_ = SDL_CreateRenderer(
       window_, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
   return renderer_ != nullptr;
@@ -61,6 +62,11 @@ bool VideoRenderer::init() {
 
 void VideoRenderer::shutdown() {
   clearFrame();
+  if (hudTexture_) {
+    SDL_DestroyTexture(hudTexture_);
+    hudTexture_ = nullptr;
+  }
+  cachedHudText_.clear();
   if (fontTitle_) { TTF_CloseFont(fontTitle_); fontTitle_ = nullptr; }
   if (fontIp_) { TTF_CloseFont(fontIp_); fontIp_ = nullptr; }
   if (fontBody_) { TTF_CloseFont(fontBody_); fontBody_ = nullptr; }
@@ -85,7 +91,7 @@ void VideoRenderer::clearFrame() {
   }
   frameW_ = 0;
   frameH_ = 0;
-  isYuvTexture_ = false;
+  textureKind_ = FrameTextureKind::None;
 }
 
 void VideoRenderer::drawText(
@@ -109,28 +115,68 @@ void VideoRenderer::drawText(
   SDL_FreeSurface(surf);
 }
 
+void VideoRenderer::updateHudCache(const std::string& statusLine) {
+  if (!renderer_ || !fontSmall_ || statusLine == cachedHudText_) return;
+
+  if (hudTexture_) {
+    SDL_DestroyTexture(hudTexture_);
+    hudTexture_ = nullptr;
+    hudTexW_ = 0;
+    hudTexH_ = 0;
+  }
+  cachedHudText_ = statusLine;
+  if (statusLine.empty()) return;
+
+  const SDL_Color hudColor{241, 245, 249, 255};
+  SDL_Surface* surf = TTF_RenderUTF8_Blended(fontSmall_, statusLine.c_str(), hudColor);
+  if (!surf) return;
+
+  hudTexture_ = SDL_CreateTextureFromSurface(renderer_, surf);
+  if (hudTexture_) {
+    hudTexW_ = surf->w;
+    hudTexH_ = surf->h;
+  }
+  SDL_FreeSurface(surf);
+}
+
 bool VideoRenderer::uploadJpegFrame(const std::vector<uint8_t>& jpegBytes) {
   if (jpegBytes.empty() || !renderer_) return false;
 
   SDL_RWops* rw = SDL_RWFromConstMem(jpegBytes.data(), static_cast<int>(jpegBytes.size()));
   if (!rw) return false;
 
-  SDL_Surface* surf = IMG_Load_RW(rw, 1);
-  if (!surf) return false;
+  SDL_Surface* rawSurf = IMG_Load_RW(rw, 1);
+  if (!rawSurf) return false;
 
-  SDL_Texture* nextTex = SDL_CreateTextureFromSurface(renderer_, surf);
-  frameW_ = surf->w;
-  frameH_ = surf->h;
-  SDL_FreeSurface(surf);
-
-  if (!nextTex) return false;
-
-  if (frameTexture_) {
-    SDL_DestroyTexture(frameTexture_);
+  SDL_Surface* rgbaSurf = rawSurf;
+  if (rawSurf->format->format != SDL_PIXELFORMAT_RGBA32) {
+    rgbaSurf = SDL_ConvertSurfaceFormat(rawSurf, SDL_PIXELFORMAT_RGBA32, 0);
+    SDL_FreeSurface(rawSurf);
+    if (!rgbaSurf) return false;
   }
-  frameTexture_ = nextTex;
-  isYuvTexture_ = false;
-  return true;
+
+  // Reutilizar textura streaming GX2 para no crear/destruir texturas GPU cada frame
+  if (!frameTexture_ || textureKind_ != FrameTextureKind::RgbaStreaming ||
+      frameW_ != rgbaSurf->w || frameH_ != rgbaSurf->h) {
+    clearFrame();
+    frameTexture_ = SDL_CreateTexture(
+        renderer_,
+        SDL_PIXELFORMAT_RGBA32,
+        SDL_TEXTUREACCESS_STREAMING,
+        rgbaSurf->w,
+        rgbaSurf->h);
+    if (!frameTexture_) {
+      SDL_FreeSurface(rgbaSurf);
+      return false;
+    }
+    frameW_ = rgbaSurf->w;
+    frameH_ = rgbaSurf->h;
+    textureKind_ = FrameTextureKind::RgbaStreaming;
+  }
+
+  bool ok = (SDL_UpdateTexture(frameTexture_, nullptr, rgbaSurf->pixels, rgbaSurf->pitch) == 0);
+  SDL_FreeSurface(rgbaSurf);
+  return ok;
 }
 
 bool VideoRenderer::uploadYuvFrame(
@@ -143,7 +189,8 @@ bool VideoRenderer::uploadYuvFrame(
     return false;
   }
 
-  if (!frameTexture_ || !isYuvTexture_ || frameW_ != width || frameH_ != height) {
+  if (!frameTexture_ || textureKind_ != FrameTextureKind::Yuv420p ||
+      frameW_ != width || frameH_ != height) {
     clearFrame();
     frameTexture_ = SDL_CreateTexture(
         renderer_,
@@ -154,7 +201,7 @@ bool VideoRenderer::uploadYuvFrame(
     if (!frameTexture_) return false;
     frameW_ = width;
     frameH_ = height;
-    isYuvTexture_ = true;
+    textureKind_ = FrameTextureKind::Yuv420p;
   }
 
   return SDL_UpdateYUVTexture(
@@ -166,6 +213,39 @@ bool VideoRenderer::uploadYuvFrame(
              width / 2,
              vPlane,
              width / 2) == 0;
+}
+
+bool VideoRenderer::uploadNv12Frame(
+    int width,
+    int height,
+    const uint8_t* yPlane,
+    const uint8_t* uvPlane) {
+  if (!renderer_ || width <= 0 || height <= 0 || !yPlane || !uvPlane) {
+    return false;
+  }
+
+  if (!frameTexture_ || textureKind_ != FrameTextureKind::Nv12 ||
+      frameW_ != width || frameH_ != height) {
+    clearFrame();
+    frameTexture_ = SDL_CreateTexture(
+        renderer_,
+        SDL_PIXELFORMAT_NV12,
+        SDL_TEXTUREACCESS_STREAMING,
+        width,
+        height);
+    if (!frameTexture_) return false;
+    frameW_ = width;
+    frameH_ = height;
+    textureKind_ = FrameTextureKind::Nv12;
+  }
+
+  return SDL_UpdateNVTexture(
+             frameTexture_,
+             nullptr,
+             yPlane,
+             width,
+             uvPlane,
+             width) == 0;
 }
 
 void VideoRenderer::renderStandby(
@@ -325,14 +405,18 @@ void VideoRenderer::renderFrame(bool showHud, const std::string& statusLine) {
         dstW,
         dstH};
 
-    SDL_RenderCopyEx(
-        renderer_,
-        frameTexture_,
-        nullptr,
-        &dst,
-        static_cast<double>(rotationDeg_),
-        nullptr,
-        SDL_FLIP_NONE);
+    if (rotationDeg_ == 0) {
+      SDL_RenderCopy(renderer_, frameTexture_, nullptr, &dst);
+    } else {
+      SDL_RenderCopyEx(
+          renderer_,
+          frameTexture_,
+          nullptr,
+          &dst,
+          static_cast<double>(rotationDeg_),
+          nullptr,
+          SDL_FLIP_NONE);
+    }
   }
 
   if (showHud) {
@@ -343,8 +427,11 @@ void VideoRenderer::renderFrame(bool showHud, const std::string& statusLine) {
     SDL_SetRenderDrawColor(renderer_, 0, 154, 199, 255);
     SDL_RenderDrawRect(renderer_, &hud);
 
-    const SDL_Color hudColor{241, 245, 249, 255};
-    drawText(statusLine, hud.x + 14, hud.y + 7, fontSmall_, hudColor, false);
+    updateHudCache(statusLine);
+    if (hudTexture_) {
+      SDL_Rect textDst{hud.x + 14, hud.y + 7, hudTexW_, hudTexH_};
+      SDL_RenderCopy(renderer_, hudTexture_, nullptr, &textDst);
+    }
   }
 
   SDL_RenderPresent(renderer_);

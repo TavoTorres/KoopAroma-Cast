@@ -25,6 +25,11 @@ class VideoRenderer {
       const uint8_t* yPlane,
       const uint8_t* uPlane,
       const uint8_t* vPlane);
+  bool uploadNv12Frame(
+      int width,
+      int height,
+      const uint8_t* yPlane,
+      const uint8_t* uvPlane);
   void renderStandby(
       const std::string& localIp,
       const std::string& dlnaStatus,
@@ -46,6 +51,13 @@ class VideoRenderer {
   int rotationDegrees() const { return rotationDeg_; }
 
  private:
+  enum class FrameTextureKind {
+    None,
+    RgbaStreaming,
+    Yuv420p,
+    Nv12,
+  };
+
   void loadWiiUSystemFonts();
   void drawText(
       const std::string& text,
@@ -54,11 +66,17 @@ class VideoRenderer {
       TTF_Font* font,
       SDL_Color color,
       bool centered);
+  void updateHudCache(const std::string& statusLine);
 
   SDL_Window* window_ = nullptr;
   SDL_Renderer* renderer_ = nullptr;
   SDL_Texture* frameTexture_ = nullptr;
-  bool isYuvTexture_ = false;
+  FrameTextureKind textureKind_ = FrameTextureKind::None;
+
+  SDL_Texture* hudTexture_ = nullptr;
+  int hudTexW_ = 0;
+  int hudTexH_ = 0;
+  std::string cachedHudText_;
 
   TTF_Font* fontTitle_ = nullptr;
   TTF_Font* fontIp_ = nullptr;

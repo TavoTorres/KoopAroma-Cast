@@ -4,10 +4,14 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#if __has_include(<netinet/tcp.h>)
+#include <netinet/tcp.h>
+#endif
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
@@ -15,6 +19,15 @@
 namespace aromacast {
 
 namespace {
+
+void configureLowLatencySocket(int fd) {
+  int rcvBuf = 256 * 1024;
+  setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
+#ifdef TCP_NODELAY
+  int noDelay = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &noDelay, sizeof(noDelay));
+#endif
+}
 
 constexpr size_t kMaxFrameBytes = 2 * 1024 * 1024;  // 2 MB por fotograma JPEG
 
@@ -189,6 +202,8 @@ void MjpegCastServer::mjpegPullLoop(std::string streamUrl) {
     return;
   }
 
+  configureLowLatencySocket(fd);
+
   std::ostringstream req;
   req << "GET " << path << " HTTP/1.1\r\n"
       << "Host: " << host << ":" << port << "\r\n"
@@ -200,8 +215,9 @@ void MjpegCastServer::mjpegPullLoop(std::string streamUrl) {
   clientConnected_.store(true);
 
   std::vector<uint8_t> ring;
-  ring.reserve(256 * 1024);
-  uint8_t chunk[8192];
+  ring.reserve(512 * 1024);
+  uint8_t chunk[16384];
+  size_t scanOffset = 0;
 
   while (pullRunning_.load()) {
     ssize_t n = recv(fd, chunk, sizeof(chunk), 0);
@@ -210,28 +226,71 @@ void MjpegCastServer::mjpegPullLoop(std::string streamUrl) {
     ring.insert(ring.end(), chunk, chunk + n);
     if (ring.size() > kMaxFrameBytes) {
       ring.clear();
+      scanOffset = 0;
       continue;
     }
 
-    // Buscar marcadores JPEG SOI (FF D8) y EOI (FF D9)
+    // Buscar marcadores JPEG SOI (FF D8) y EOI (FF D9) en O(N),
+    // saltando frames antiguos si llegaron varios juntos para evitar lag acumulado.
     constexpr uint8_t kSoi[2] = {0xFF, 0xD8};
     constexpr uint8_t kEoi[2] = {0xFF, 0xD9};
-    while (ring.size() >= 4) {
-      auto soi = std::search(ring.begin(), ring.end(), std::begin(kSoi), std::end(kSoi));
-      if (soi == ring.end()) {
-        ring.clear();
-        break;
-      }
-      auto eoi = std::search(soi + 2, ring.end(), std::begin(kEoi), std::end(kEoi));
-      if (eoi == ring.end()) {
-        if (soi != ring.begin()) {
-          ring.erase(ring.begin(), soi);
+    bool hasCompleteFrame = false;
+    size_t latestSoi = 0;
+    size_t latestEoiEnd = 0;
+    size_t cursor = 0;
+
+    while (cursor + 4 <= ring.size()) {
+      auto soiIt = std::search(
+          ring.begin() + static_cast<std::ptrdiff_t>(cursor),
+          ring.end(),
+          std::begin(kSoi),
+          std::end(kSoi));
+      if (soiIt == ring.end()) {
+        if (!hasCompleteFrame) {
+          ring.clear();
+          scanOffset = 0;
         }
         break;
       }
 
-      std::vector<uint8_t> frame(soi, eoi + 2);
-      ring.erase(ring.begin(), eoi + 2);
+      size_t soiIdx = static_cast<size_t>(soiIt - ring.begin());
+      size_t eoiSearchStart = std::max(soiIdx + 2, scanOffset);
+      if (eoiSearchStart >= ring.size()) {
+        if (!hasCompleteFrame && soiIdx > 0) {
+          ring.erase(ring.begin(), ring.begin() + static_cast<std::ptrdiff_t>(soiIdx));
+          scanOffset = ring.size() > 1 ? ring.size() - 1 : 0;
+        }
+        break;
+      }
+
+      auto eoiIt = std::search(
+          ring.begin() + static_cast<std::ptrdiff_t>(eoiSearchStart),
+          ring.end(),
+          std::begin(kEoi),
+          std::end(kEoi));
+      if (eoiIt == ring.end()) {
+        if (!hasCompleteFrame) {
+          if (soiIdx > 0) {
+            ring.erase(ring.begin(), ring.begin() + static_cast<std::ptrdiff_t>(soiIdx));
+          }
+          scanOffset = ring.size() > 1 ? ring.size() - 1 : 0;
+        }
+        break;
+      }
+
+      latestSoi = soiIdx;
+      latestEoiEnd = static_cast<size_t>(eoiIt - ring.begin()) + 2;
+      hasCompleteFrame = true;
+      cursor = latestEoiEnd;
+      scanOffset = latestEoiEnd;
+    }
+
+    if (hasCompleteFrame) {
+      std::vector<uint8_t> frame(
+          ring.begin() + static_cast<std::ptrdiff_t>(latestSoi),
+          ring.begin() + static_cast<std::ptrdiff_t>(latestEoiEnd));
+      ring.erase(ring.begin(), ring.begin() + static_cast<std::ptrdiff_t>(latestEoiEnd));
+      scanOffset = 0;
       storeFrame(std::move(frame), "MJPEG Live");
     }
   }
@@ -252,25 +311,31 @@ void MjpegCastServer::acceptLoop() {
       continue;
     }
 
+    configureLowLatencySocket(clientFd);
     handleClient(clientFd);
     close(clientFd);
   }
 }
 
 void MjpegCastServer::handleClient(int clientFd) {
-  std::string headerBuf;
-  headerBuf.reserve(2048);
+  std::string rawBuf;
+  rawBuf.reserve(4096);
+  char tmp[4096];
+  size_t headerEnd = std::string::npos;
 
-  char ch = 0;
-  while (headerBuf.size() < 8192) {
-    ssize_t n = recv(clientFd, &ch, 1, 0);
+  while (rawBuf.size() < 8192) {
+    ssize_t n = recv(clientFd, tmp, sizeof(tmp), 0);
     if (n <= 0) return;
-    headerBuf.push_back(ch);
-    if (headerBuf.size() >= 4 &&
-        headerBuf.compare(headerBuf.size() - 4, 4, "\r\n\r\n") == 0) {
+    rawBuf.append(tmp, static_cast<size_t>(n));
+    headerEnd = rawBuf.find("\r\n\r\n");
+    if (headerEnd != std::string::npos) {
       break;
     }
   }
+  if (headerEnd == std::string::npos) return;
+
+  std::string headerBuf = rawBuf.substr(0, headerEnd + 4);
+  const size_t bodyStart = headerEnd + 4;
 
   std::istringstream iss(headerBuf);
   std::string method, path;
@@ -309,7 +374,12 @@ void MjpegCastServer::handleClient(int clientFd) {
 
     if (contentLength > 0 && contentLength <= kMaxFrameBytes) {
       std::vector<uint8_t> jpeg(contentLength);
-      if (recvExact(clientFd, jpeg.data(), contentLength)) {
+      const size_t alreadyRead = std::min(contentLength, rawBuf.size() - bodyStart);
+      if (alreadyRead > 0) {
+        std::memcpy(jpeg.data(), rawBuf.data() + bodyStart, alreadyRead);
+      }
+      const size_t remaining = contentLength - alreadyRead;
+      if (remaining == 0 || recvExact(clientFd, jpeg.data() + alreadyRead, remaining)) {
         clientConnected_.store(true);
         storeFrame(std::move(jpeg), "Screen Cast HTTP");
         sendOkResponse(clientFd, "OK");
@@ -393,7 +463,9 @@ bool MjpegCastServer::popLatestFrame(FrameSnapshot& outFrame, uint64_t lastSeenS
   if (latestFrame_.sequence == 0 || latestFrame_.sequence == lastSeenSeq) {
     return false;
   }
-  outFrame = latestFrame_;
+  outFrame.sequence = latestFrame_.sequence;
+  outFrame.sourceLabel = latestFrame_.sourceLabel;
+  outFrame.jpegData.swap(latestFrame_.jpegData);
   return true;
 }
 

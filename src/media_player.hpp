@@ -9,12 +9,18 @@
 
 namespace aromacast {
 
+enum class VideoPixelFormat {
+  Yuv420p,
+  Nv12,
+};
+
 struct YuvFrameSnapshot {
   int width = 0;
   int height = 0;
+  VideoPixelFormat format = VideoPixelFormat::Yuv420p;
   std::vector<uint8_t> yPlane;
-  std::vector<uint8_t> uPlane;
-  std::vector<uint8_t> vPlane;
+  std::vector<uint8_t> uPlane;  // YUV420P: plano U | NV12: plano UV intercalado
+  std::vector<uint8_t> vPlane;  // YUV420P: plano V | NV12: sin uso
   uint64_t sequence = 0;
 };
 
@@ -42,6 +48,7 @@ class MediaPlayer {
   void setVolume(int percent, bool muted);
   void stop();
 
+  bool isActive() const { return running_.load(); }
   bool popLatestYuvFrame(YuvFrameSnapshot& outFrame, uint64_t lastSeenSeq);
   PlaybackMetrics getMetrics();
 

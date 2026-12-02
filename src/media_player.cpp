@@ -33,7 +33,7 @@ bool MediaPlayer::initAudio() {
   desired.freq = 48000;
   desired.format = AUDIO_S16SYS;
   desired.channels = 2;
-  desired.samples = 2048;
+  desired.samples = 1024;
 
   SDL_AudioSpec obtained{};
   audioDeviceId_ = SDL_OpenAudioDevice(nullptr, 0, &desired, &obtained, 0);
@@ -115,7 +115,13 @@ bool MediaPlayer::popLatestYuvFrame(YuvFrameSnapshot& outFrame, uint64_t lastSee
   if (latestFrame_.sequence == 0 || latestFrame_.sequence == lastSeenSeq) {
     return false;
   }
-  outFrame = latestFrame_;
+  outFrame.width = latestFrame_.width;
+  outFrame.height = latestFrame_.height;
+  outFrame.format = latestFrame_.format;
+  outFrame.sequence = latestFrame_.sequence;
+  outFrame.yPlane.swap(latestFrame_.yPlane);
+  outFrame.uPlane.swap(latestFrame_.uPlane);
+  outFrame.vPlane.swap(latestFrame_.vPlane);
   return true;
 }
 
@@ -128,11 +134,16 @@ void MediaPlayer::decodeLoop(std::string url) {
   avformat_network_init();
 
   AVFormatContext* fmtCtx = avformat_alloc_context();
+  fmtCtx->flags |= AVFMT_FLAG_NOBUFFER;
+  fmtCtx->probesize = 262144;
+  fmtCtx->max_analyze_duration = 500000;
+
   AVDictionary* opts = nullptr;
   av_dict_set(&opts, "reconnect", "1", 0);
   av_dict_set(&opts, "reconnect_streamed", "1", 0);
   av_dict_set(&opts, "reconnect_delay_max", "3", 0);
   av_dict_set(&opts, "rw_timeout", "8000000", 0);
+  av_dict_set(&opts, "fflags", "nobuffer", 0);
 
   if (avformat_open_input(&fmtCtx, url.c_str(), nullptr, &opts) != 0) {
     av_dict_free(&opts);
@@ -172,7 +183,9 @@ void MediaPlayer::decodeLoop(std::string url) {
     if (vcodec) {
       vCtx = avcodec_alloc_context3(vcodec);
       avcodec_parameters_to_context(vCtx, vpar);
-      vCtx->thread_count = 2;
+      vCtx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+      vCtx->flags2 |= AV_CODEC_FLAG2_FAST;
+      vCtx->thread_count = (std::strcmp(vcodec->name, "h264_wiiu") == 0) ? 1 : 2;
       if (avcodec_open2(vCtx, vcodec, nullptr) < 0) {
         avcodec_free_context(&vCtx);
       }
@@ -238,21 +251,32 @@ void MediaPlayer::decodeLoop(std::string url) {
 
   int scaledW = 0;
   int scaledH = 0;
+  int swsSrcW = 0;
+  int swsSrcH = 0;
+  int swsSrcFmt = -1;
   std::vector<uint8_t> yuvBuf;
+  std::vector<int16_t> pcm;
+  YuvFrameSnapshot stagingFrame;
   int64_t startWallUs = av_gettime_relative();
   double basePtsSec = -1.0;
+  int consecutiveDrops = 0;
 
   while (running_.load()) {
     if (paused_.load()) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      double curElapsed = 0.0;
+      {
+        std::lock_guard<std::mutex> lock(metricsMutex_);
+        curElapsed = metrics_.elapsedSec;
+      }
       startWallUs = av_gettime_relative() - static_cast<int64_t>(
-          (metrics_.elapsedSec > 0.0 ? metrics_.elapsedSec : 0.0) * 1000000.0);
+          (curElapsed > 0.0 ? curElapsed : 0.0) * 1000000.0);
       continue;
     }
 
-    // Evitar desbordamiento de cola de audio SDL
-    if (audioDeviceId_ != 0 && SDL_GetQueuedAudioSize(audioDeviceId_) > 48000 * 4 * 2) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    // Mantener cola de audio compacta (~0.5s max) para reducir latencia
+    if (audioDeviceId_ != 0 && SDL_GetQueuedAudioSize(audioDeviceId_) > 48000 * 2) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(6));
       continue;
     }
 
@@ -263,41 +287,141 @@ void MediaPlayer::decodeLoop(std::string url) {
     if (vCtx && pkt->stream_index == videoIdx) {
       if (avcodec_send_packet(vCtx, pkt) == 0) {
         while (running_.load() && avcodec_receive_frame(vCtx, frame) == 0) {
-          int targetW = std::min(frame->width, AppConfig::kOutputWidth);
-          int targetH = std::min(frame->height, AppConfig::kOutputHeight);
-          // Mantener dimensiones pares para YUV420P
-          targetW &= ~1;
-          targetH &= ~1;
-          if (targetW < 2 || targetH < 2) continue;
+          // Sincronizar presentacion con PTS y descartar frames atrasados para evitar lag acumulado
+          if (frame->best_effort_timestamp != AV_NOPTS_VALUE) {
+            double ptsSec = static_cast<double>(frame->best_effort_timestamp) *
+                            av_q2d(fmtCtx->streams[videoIdx]->time_base);
+            if (basePtsSec < 0.0) {
+              basePtsSec = ptsSec;
+              startWallUs = av_gettime_relative();
+            }
+            double relPts = ptsSec - basePtsSec;
+            double wallSec = static_cast<double>(av_gettime_relative() - startWallUs) / 1000000.0;
+            double delay = relPts - wallSec;
 
-          if (!swsCtx || scaledW != targetW || scaledH != targetH) {
-            if (swsCtx) sws_freeContext(swsCtx);
-            scaledW = targetW;
-            scaledH = targetH;
-            swsCtx = sws_getContext(
-                frame->width,
-                frame->height,
-                static_cast<AVPixelFormat>(frame->format),
-                scaledW,
-                scaledH,
-                AV_PIX_FMT_YUV420P,
-                SWS_FAST_BILINEAR,
-                nullptr,
-                nullptr,
-                nullptr);
-            int bufSize = av_image_get_buffer_size(AV_PIX_FMT_YUV420P, scaledW, scaledH, 1);
-            yuvBuf.resize(static_cast<size_t>(bufSize));
-            av_image_fill_arrays(
-                yuvFrame->data,
-                yuvFrame->linesize,
-                yuvBuf.data(),
-                AV_PIX_FMT_YUV420P,
-                scaledW,
-                scaledH,
-                1);
+            if (delay < -1.0) {
+              // Re-anclar reloj tras un corte de red para no quedar desfasado
+              basePtsSec = ptsSec;
+              startWallUs = av_gettime_relative();
+              consecutiveDrops = 0;
+            } else if (delay < -0.15 && consecutiveDrops < 3) {
+              consecutiveDrops += 1;
+              continue;
+            } else {
+              consecutiveDrops = 0;
+              if (delay > 0.002 && delay < 0.5) {
+                std::this_thread::sleep_for(
+                    std::chrono::microseconds(static_cast<int64_t>(delay * 1000000.0)));
+              }
+            }
+
+            std::lock_guard<std::mutex> lock(metricsMutex_);
+            metrics_.elapsedSec = std::max(0.0, ptsSec);
           }
 
-          if (swsCtx) {
+          const int srcW = frame->width & ~1;
+          const int srcH = frame->height & ~1;
+          if (srcW < 2 || srcH < 2) continue;
+
+          const size_t ySize = static_cast<size_t>(srcW) * static_cast<size_t>(srcH);
+
+          // Ruta rapida SIN sws_scale: subir NV12 (nativo de h264_wiiu) o YUV420P directo a GPU GX2
+          if (frame->format == AV_PIX_FMT_NV12) {
+            const size_t uvSize = ySize / 2;
+            stagingFrame.width = srcW;
+            stagingFrame.height = srcH;
+            stagingFrame.format = VideoPixelFormat::Nv12;
+            stagingFrame.yPlane.resize(ySize);
+            stagingFrame.uPlane.resize(uvSize);
+
+            if (frame->linesize[0] == srcW) {
+              std::memcpy(stagingFrame.yPlane.data(), frame->data[0], ySize);
+            } else {
+              for (int r = 0; r < srcH; ++r) {
+                std::memcpy(
+                    stagingFrame.yPlane.data() + static_cast<size_t>(r) * srcW,
+                    frame->data[0] + r * frame->linesize[0],
+                    static_cast<size_t>(srcW));
+              }
+            }
+            if (frame->linesize[1] == srcW) {
+              std::memcpy(stagingFrame.uPlane.data(), frame->data[1], uvSize);
+            } else {
+              for (int r = 0; r < srcH / 2; ++r) {
+                std::memcpy(
+                    stagingFrame.uPlane.data() + static_cast<size_t>(r) * srcW,
+                    frame->data[1] + r * frame->linesize[1],
+                    static_cast<size_t>(srcW));
+              }
+            }
+          } else if (frame->format == AV_PIX_FMT_YUV420P || frame->format == AV_PIX_FMT_YUVJ420P) {
+            const size_t uvSize = ySize / 4;
+            const int halfW = srcW / 2;
+            stagingFrame.width = srcW;
+            stagingFrame.height = srcH;
+            stagingFrame.format = VideoPixelFormat::Yuv420p;
+            stagingFrame.yPlane.resize(ySize);
+            stagingFrame.uPlane.resize(uvSize);
+            stagingFrame.vPlane.resize(uvSize);
+
+            if (frame->linesize[0] == srcW) {
+              std::memcpy(stagingFrame.yPlane.data(), frame->data[0], ySize);
+            } else {
+              for (int r = 0; r < srcH; ++r) {
+                std::memcpy(
+                    stagingFrame.yPlane.data() + static_cast<size_t>(r) * srcW,
+                    frame->data[0] + r * frame->linesize[0],
+                    static_cast<size_t>(srcW));
+              }
+            }
+            for (int r = 0; r < srcH / 2; ++r) {
+              std::memcpy(
+                  stagingFrame.uPlane.data() + static_cast<size_t>(r) * halfW,
+                  frame->data[1] + r * frame->linesize[1],
+                  static_cast<size_t>(halfW));
+              std::memcpy(
+                  stagingFrame.vPlane.data() + static_cast<size_t>(r) * halfW,
+                  frame->data[2] + r * frame->linesize[2],
+                  static_cast<size_t>(halfW));
+            }
+          } else {
+            // Fallback sws_scale solo para formatos exoticos (RGB, YUV422, YUV444, etc.)
+            int targetW = std::min(srcW, AppConfig::kOutputWidth) & ~1;
+            int targetH = std::min(srcH, AppConfig::kOutputHeight) & ~1;
+            if (targetW < 2 || targetH < 2) continue;
+
+            if (!swsCtx || scaledW != targetW || scaledH != targetH ||
+                swsSrcW != frame->width || swsSrcH != frame->height || swsSrcFmt != frame->format) {
+              if (swsCtx) sws_freeContext(swsCtx);
+              scaledW = targetW;
+              scaledH = targetH;
+              swsSrcW = frame->width;
+              swsSrcH = frame->height;
+              swsSrcFmt = frame->format;
+              swsCtx = sws_getContext(
+                  frame->width,
+                  frame->height,
+                  static_cast<AVPixelFormat>(frame->format),
+                  scaledW,
+                  scaledH,
+                  AV_PIX_FMT_YUV420P,
+                  SWS_FAST_BILINEAR,
+                  nullptr,
+                  nullptr,
+                  nullptr);
+              int bufSize = av_image_get_buffer_size(AV_PIX_FMT_YUV420P, scaledW, scaledH, 1);
+              yuvBuf.resize(static_cast<size_t>(bufSize));
+              av_image_fill_arrays(
+                  yuvFrame->data,
+                  yuvFrame->linesize,
+                  yuvBuf.data(),
+                  AV_PIX_FMT_YUV420P,
+                  scaledW,
+                  scaledH,
+                  1);
+            }
+
+            if (!swsCtx) continue;
             sws_scale(
                 swsCtx,
                 frame->data,
@@ -307,50 +431,42 @@ void MediaPlayer::decodeLoop(std::string url) {
                 yuvFrame->data,
                 yuvFrame->linesize);
 
-            // Sincronizar presentacion con PTS
-            if (frame->best_effort_timestamp != AV_NOPTS_VALUE) {
-              double ptsSec = static_cast<double>(frame->best_effort_timestamp) *
-                              av_q2d(fmtCtx->streams[videoIdx]->time_base);
-              if (basePtsSec < 0.0) {
-                basePtsSec = ptsSec;
-                startWallUs = av_gettime_relative();
-              }
-              double relPts = ptsSec - basePtsSec;
-              double wallSec = static_cast<double>(av_gettime_relative() - startWallUs) / 1000000.0;
-              double delay = relPts - wallSec;
-              if (delay > 0.002 && delay < 0.5) {
-                std::this_thread::sleep_for(
-                    std::chrono::microseconds(static_cast<int64_t>(delay * 1000000.0)));
-              }
-              std::lock_guard<std::mutex> lock(metricsMutex_);
-              metrics_.elapsedSec = std::max(0.0, ptsSec);
-            }
-
-            const size_t ySize = static_cast<size_t>(scaledW) * static_cast<size_t>(scaledH);
-            const size_t uvSize = ySize / 4;
-            std::lock_guard<std::mutex> lock(frameMutex_);
-            latestFrame_.width = scaledW;
-            latestFrame_.height = scaledH;
-            latestFrame_.yPlane.resize(ySize);
-            latestFrame_.uPlane.resize(uvSize);
-            latestFrame_.vPlane.resize(uvSize);
+            const size_t outY = static_cast<size_t>(scaledW) * static_cast<size_t>(scaledH);
+            const size_t outUv = outY / 4;
+            stagingFrame.width = scaledW;
+            stagingFrame.height = scaledH;
+            stagingFrame.format = VideoPixelFormat::Yuv420p;
+            stagingFrame.yPlane.resize(outY);
+            stagingFrame.uPlane.resize(outUv);
+            stagingFrame.vPlane.resize(outUv);
 
             for (int r = 0; r < scaledH; ++r) {
               std::memcpy(
-                  latestFrame_.yPlane.data() + r * scaledW,
+                  stagingFrame.yPlane.data() + static_cast<size_t>(r) * scaledW,
                   yuvFrame->data[0] + r * yuvFrame->linesize[0],
                   static_cast<size_t>(scaledW));
             }
             for (int r = 0; r < scaledH / 2; ++r) {
               std::memcpy(
-                  latestFrame_.uPlane.data() + r * (scaledW / 2),
+                  stagingFrame.uPlane.data() + static_cast<size_t>(r) * (scaledW / 2),
                   yuvFrame->data[1] + r * yuvFrame->linesize[1],
                   static_cast<size_t>(scaledW / 2));
               std::memcpy(
-                  latestFrame_.vPlane.data() + r * (scaledW / 2),
+                  stagingFrame.vPlane.data() + static_cast<size_t>(r) * (scaledW / 2),
                   yuvFrame->data[2] + r * yuvFrame->linesize[2],
                   static_cast<size_t>(scaledW / 2));
             }
+          }
+
+          // Intercambio zero-copy bajo mutex (nanosegundos)
+          {
+            std::lock_guard<std::mutex> lock(frameMutex_);
+            latestFrame_.width = stagingFrame.width;
+            latestFrame_.height = stagingFrame.height;
+            latestFrame_.format = stagingFrame.format;
+            latestFrame_.yPlane.swap(stagingFrame.yPlane);
+            latestFrame_.uPlane.swap(stagingFrame.uPlane);
+            latestFrame_.vPlane.swap(stagingFrame.vPlane);
             latestFrame_.sequence += 1;
           }
         }
@@ -363,7 +479,10 @@ void MediaPlayer::decodeLoop(std::string url) {
               48000,
               aCtx->sample_rate,
               AV_ROUND_UP);
-          std::vector<int16_t> pcm(static_cast<size_t>(outSamples) * 2);
+          const size_t needed = static_cast<size_t>(outSamples) * 2;
+          if (pcm.size() < needed) {
+            pcm.resize(needed);
+          }
           uint8_t* outPtr[1] = {reinterpret_cast<uint8_t*>(pcm.data())};
 
           int converted = swr_convert(
