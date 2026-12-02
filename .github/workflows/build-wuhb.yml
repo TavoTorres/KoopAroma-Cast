@@ -1,0 +1,49 @@
+name: Compilar KoopAromaCast (.wuhb para Aroma)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-wuhb:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkitppc:latest
+
+    steps:
+      - name: Descargar código fuente
+        uses: actions/checkout@v4
+
+      - name: Instalar librerías base de Wii U (WUT + SDL2 + SDL2_ttf)
+        run: |
+          dkp-pacman -Syu --noconfirm wiiu-dev wiiu-sdl2 wiiu-sdl2_image wiiu-sdl2_ttf ppc-zlib ppc-mbedtls
+
+      - name: Restaurar caché de FFmpeg-wiiu
+        id: cache-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: /opt/devkitpro/portlibs/wiiu
+          key: ffmpeg-wiiu-v1
+
+      - name: Compilar FFmpeg-wiiu (solo la primera vez)
+        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          source /etc/profile.d/devkit-env.sh
+          git clone --depth 1 https://github.com/GaryOderNichts/FFmpeg-wiiu.git /tmp/FFmpeg-wiiu
+          cd /tmp/FFmpeg-wiiu
+          ./configure-wiiu --enable-network --enable-protocol=http,tcp,hls --enable-demuxer=mov,matroska,mpegts,mp3,flac,hls,mjpeg --enable-decoder=h264,h264_wiiu,aac,mp3,flac,mjpeg,mpeg4
+          make -j$(nproc)
+          make install
+
+      - name: Configurar y compilar KoopAromaCast.wuhb
+        run: |
+          source /etc/profile.d/devkit-env.sh
+          cmake -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/cmake/WiiU.cmake -B build
+          cmake --build build -j$(nproc)
+
+      - name: Subir artefacto KoopAromaCast.wuhb
+        uses: actions/upload-artifact@v4
+        with:
+          name: KoopAromaCast-aroma-wuhb
+          path: build/KoopAromaCast.wuhb

@@ -1,0 +1,74 @@
+#pragma once
+
+#include "config.hpp"
+
+#include <SDL2/SDL.h>
+#include <SDL2/SDL_ttf.h>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace aromacast {
+
+class VideoRenderer {
+ public:
+  VideoRenderer() = default;
+  ~VideoRenderer();
+
+  bool init();
+  void shutdown();
+
+  bool uploadJpegFrame(const std::vector<uint8_t>& jpegBytes);
+  bool uploadYuvFrame(
+      int width,
+      int height,
+      const uint8_t* yPlane,
+      const uint8_t* uPlane,
+      const uint8_t* vPlane);
+  void renderStandby(
+      const std::string& localIp,
+      const std::string& dlnaStatus,
+      const std::string& dlnaUri,
+      uint32_t framesReceived);
+  void renderAudioOnly(
+      const std::string& localIp,
+      const std::string& mediaUrl,
+      double elapsedSec,
+      double durationSec,
+      int volume,
+      bool paused);
+  void renderFrame(bool showHud, const std::string& statusLine);
+
+  void cycleAspectFit();
+  void toggleRotation();
+  void clearFrame();
+  std::string aspectLabel() const;
+  int rotationDegrees() const { return rotationDeg_; }
+
+ private:
+  void loadWiiUSystemFonts();
+  void drawText(
+      const std::string& text,
+      int x,
+      int y,
+      TTF_Font* font,
+      SDL_Color color,
+      bool centered);
+
+  SDL_Window* window_ = nullptr;
+  SDL_Renderer* renderer_ = nullptr;
+  SDL_Texture* frameTexture_ = nullptr;
+  bool isYuvTexture_ = false;
+
+  TTF_Font* fontTitle_ = nullptr;
+  TTF_Font* fontIp_ = nullptr;
+  TTF_Font* fontBody_ = nullptr;
+  TTF_Font* fontSmall_ = nullptr;
+
+  int frameW_ = 0;
+  int frameH_ = 0;
+  int rotationDeg_ = 0;
+  AspectFit aspectFit_ = AppConfig::kDefaultAspect;
+};
+
+}  // namespace aromacast
