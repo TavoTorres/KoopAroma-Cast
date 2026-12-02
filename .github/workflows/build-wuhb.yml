@@ -23,7 +23,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /opt/devkitpro/portlibs/wiiu
-          key: ffmpeg-wiiu-v2
+          key: ffmpeg-wiiu-v3
 
       - name: Compilar FFmpeg-wiiu (solo la primera vez)
         if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
@@ -33,7 +33,11 @@ jobs:
           unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS
           git clone --depth 1 https://github.com/GaryOderNichts/FFmpeg-wiiu.git /tmp/FFmpeg-wiiu
           cd /tmp/FFmpeg-wiiu
-          ./configure-wiiu --prefix=$DEVKITPRO/portlibs/wiiu --extra-cflags="-Wno-incompatible-pointer-types -Wno-implicit-function-declaration" --enable-network --enable-protocol=http,tcp,hls --enable-demuxer=mov,matroska,mpegts,mp3,flac,hls,mjpeg --enable-decoder=h264,h264_wiiu,aac,mp3,flac,mjpeg,mpeg4 || { tail -n 40 ffbuild/config.log; exit 1; }
+          sed -i '/^[[:space:]]*$/d' configure-wiiu
+          sed -i 's|--prefix=[^ ]*|--prefix=$DEVKITPRO/portlibs/wiiu|g' configure-wiiu
+          sed -i '$ s/$/ --enable-protocol=http,tcp,hls --enable-demuxer=matroska,mpegts,mp3,flac,hls,mjpeg --enable-decoder=h264,flac,mjpeg --extra-cflags="-Wno-incompatible-pointer-types -Wno-implicit-function-declaration"/' configure-wiiu
+          ./configure-wiiu || { tail -n 40 ffbuild/config.log; exit 1; }
+          sed -i 's/#define HAVE_INET_ATON 0/#define HAVE_INET_ATON 1/' config.h
           make -j$(nproc)
           make install
 
