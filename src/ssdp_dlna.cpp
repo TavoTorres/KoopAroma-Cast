@@ -55,10 +55,6 @@ bool DlnaMediaRenderer::start(uint16_t upnpPort, const std::string& localIp) {
 
   int reuse = 1;
   setsockopt(ssdpFd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-  timeval ssdpTv{};
-  ssdpTv.tv_sec = 1;
-  ssdpTv.tv_usec = 0;
-  setsockopt(ssdpFd_, SOL_SOCKET, SO_RCVTIMEO, &ssdpTv, sizeof(ssdpTv));
 
   sockaddr_in ssdpAddr{};
   ssdpAddr.sin_family = AF_INET;
@@ -80,7 +76,6 @@ bool DlnaMediaRenderer::start(uint16_t upnpPort, const std::string& localIp) {
   }
 
   setsockopt(httpFd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-  setsockopt(httpFd_, SOL_SOCKET, SO_RCVTIMEO, &ssdpTv, sizeof(ssdpTv));
 
   sockaddr_in httpAddr{};
   httpAddr.sin_family = AF_INET;
@@ -259,10 +254,6 @@ void DlnaMediaRenderer::upnpHttpLoop() {
     socklen_t len = sizeof(client);
     int fd = accept(hfd, reinterpret_cast<sockaddr*>(&client), &len);
     if (fd < 0) continue;
-    timeval rtv{};
-    rtv.tv_sec = 2;
-    rtv.tv_usec = 0;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
     handleUpnpRequest(fd);
     close(fd);
   }
@@ -276,6 +267,15 @@ void DlnaMediaRenderer::handleUpnpRequest(int clientFd) {
   size_t headerEnd = std::string::npos;
 
   while (req.size() < 16384) {
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(clientFd, &rfds);
+    timeval rtv{};
+    rtv.tv_sec = 2;
+    rtv.tv_usec = 0;
+    int ready = select(clientFd + 1, &rfds, nullptr, nullptr, &rtv);
+    if (ready <= 0 || !FD_ISSET(clientFd, &rfds)) break;
+
     ssize_t n = recv(clientFd, buf.data(), buf.size(), 0);
     if (n <= 0) break;
     req.append(buf.data(), static_cast<size_t>(n));

@@ -22,7 +22,6 @@
 int main(int /*argc*/, char** /*argv*/) {
   WHBProcInit();
   WHBLogUdpInit();
-  VPADInit();
   KPADInit();
   WPADEnableURCC(1);
 

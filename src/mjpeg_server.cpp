@@ -26,14 +26,24 @@ namespace {
 void configureLowLatencySocket(int fd) {
   int rcvBuf = 256 * 1024;
   setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
-  timeval tv{};
-  tv.tv_sec = 2;
-  tv.tv_usec = 0;
-  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 #ifdef TCP_NODELAY
   int noDelay = 1;
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &noDelay, sizeof(noDelay));
 #endif
+}
+
+ssize_t recvWithTimeout(int fd, void* dst, size_t len, int timeoutMs) {
+  fd_set rfds;
+  FD_ZERO(&rfds);
+  FD_SET(fd, &rfds);
+  timeval tv{};
+  tv.tv_sec = timeoutMs / 1000;
+  tv.tv_usec = (timeoutMs % 1000) * 1000;
+  int ready = select(fd + 1, &rfds, nullptr, nullptr, &tv);
+  if (ready <= 0 || !FD_ISSET(fd, &rfds)) {
+    return -1;
+  }
+  return recv(fd, dst, len, 0);
 }
 
 struct PullThreadArgs {
@@ -46,7 +56,7 @@ constexpr size_t kMaxFrameBytes = 2 * 1024 * 1024;  // 2 MB por fotograma JPEG
 bool recvExact(int fd, uint8_t* dst, size_t len) {
   size_t total = 0;
   while (total < len) {
-    ssize_t n = recv(fd, dst + total, len - total, 0);
+    ssize_t n = recvWithTimeout(fd, dst + total, len - total, 2000);
     if (n <= 0) return false;
     total += static_cast<size_t>(n);
   }
@@ -409,7 +419,7 @@ void MjpegCastServer::handleClient(int clientFd) {
   size_t headerEnd = std::string::npos;
 
   while (rawBuf.size() < 8192) {
-    ssize_t n = recv(clientFd, tmp.data(), tmp.size(), 0);
+    ssize_t n = recvWithTimeout(clientFd, tmp.data(), tmp.size(), 2000);
     if (n <= 0) return;
     rawBuf.append(tmp.data(), static_cast<size_t>(n));
     headerEnd = rawBuf.find("\r\n\r\n");
