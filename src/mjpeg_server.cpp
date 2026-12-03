@@ -7,10 +7,13 @@
 #if __has_include(<netinet/tcp.h>)
 #include <netinet/tcp.h>
 #endif
+#include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -23,11 +26,20 @@ namespace {
 void configureLowLatencySocket(int fd) {
   int rcvBuf = 256 * 1024;
   setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
+  timeval tv{};
+  tv.tv_sec = 2;
+  tv.tv_usec = 0;
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 #ifdef TCP_NODELAY
   int noDelay = 1;
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &noDelay, sizeof(noDelay));
 #endif
 }
+
+struct PullThreadArgs {
+  MjpegCastServer* self;
+  std::string url;
+};
 
 constexpr size_t kMaxFrameBytes = 2 * 1024 * 1024;  // 2 MB por fotograma JPEG
 
@@ -114,8 +126,35 @@ bool MjpegCastServer::start(uint16_t port, const std::string& localIp) {
   }
 
   running_.store(true);
-  worker_ = std::thread(&MjpegCastServer::acceptLoop, this);
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setstacksize(&attr, 256 * 1024);
+  if (pthread_create(&worker_, &attr, &MjpegCastServer::acceptThreadEntry, this) == 0) {
+    workerStarted_ = true;
+  } else {
+    running_.store(false);
+    close(listenFd_);
+    listenFd_ = -1;
+    pthread_attr_destroy(&attr);
+    return false;
+  }
+  pthread_attr_destroy(&attr);
   return true;
+}
+
+void* MjpegCastServer::acceptThreadEntry(void* arg) {
+  auto* self = static_cast<MjpegCastServer*>(arg);
+  self->acceptLoop();
+  return nullptr;
+}
+
+void* MjpegCastServer::pullThreadEntry(void* arg) {
+  auto* args = static_cast<PullThreadArgs*>(arg);
+  MjpegCastServer* self = args->self;
+  std::string url = std::move(args->url);
+  delete args;
+  self->mjpegPullLoop(std::move(url));
+  return nullptr;
 }
 
 void MjpegCastServer::updateLocalIp(const std::string& localIp) {
@@ -126,13 +165,14 @@ void MjpegCastServer::updateLocalIp(const std::string& localIp) {
 void MjpegCastServer::stop() {
   stopMjpegPull();
   running_.store(false);
+  if (workerStarted_) {
+    pthread_join(worker_, nullptr);
+    workerStarted_ = false;
+  }
   if (listenFd_ >= 0) {
     shutdown(listenFd_, SHUT_RDWR);
     close(listenFd_);
     listenFd_ = -1;
-  }
-  if (worker_.joinable()) {
-    worker_.join();
   }
 }
 
@@ -144,18 +184,29 @@ void MjpegCastServer::startMjpegPull(const std::string& streamUrl) {
     activePullUrl_ = streamUrl;
   }
   pullRunning_.store(true);
-  pullWorker_ = std::thread(&MjpegCastServer::mjpegPullLoop, this, streamUrl);
+  auto* args = new PullThreadArgs{this, streamUrl};
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setstacksize(&attr, 256 * 1024);
+  if (pthread_create(&pullWorker_, &attr, &MjpegCastServer::pullThreadEntry, args) == 0) {
+    pullWorkerStarted_ = true;
+  } else {
+    delete args;
+    pullRunning_.store(false);
+  }
+  pthread_attr_destroy(&attr);
 }
 
 void MjpegCastServer::stopMjpegPull() {
   pullRunning_.store(false);
+  if (pullWorkerStarted_) {
+    pthread_join(pullWorker_, nullptr);
+    pullWorkerStarted_ = false;
+  }
   if (pullFd_ >= 0) {
     shutdown(pullFd_, SHUT_RDWR);
     close(pullFd_);
     pullFd_ = -1;
-  }
-  if (pullWorker_.joinable()) {
-    pullWorker_.join();
   }
   std::lock_guard<std::mutex> lock(pullUrlMutex_);
   activePullUrl_.clear();
@@ -216,14 +267,34 @@ void MjpegCastServer::mjpegPullLoop(std::string streamUrl) {
 
   std::vector<uint8_t> ring;
   ring.reserve(512 * 1024);
-  uint8_t chunk[16384];
+  std::vector<uint8_t> chunk(16384);
   size_t scanOffset = 0;
 
   while (pullRunning_.load()) {
-    ssize_t n = recv(fd, chunk, sizeof(chunk), 0);
-    if (n <= 0) break;
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(fd, &rfds);
+    timeval tv{};
+    tv.tv_sec = 0;
+    tv.tv_usec = 250000;
+    int ready = select(fd + 1, &rfds, nullptr, nullptr, &tv);
+    if (!pullRunning_.load()) break;
+    if (ready == 0) continue;
+    if (ready < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
 
-    ring.insert(ring.end(), chunk, chunk + n);
+    ssize_t n = recv(fd, chunk.data(), chunk.size(), 0);
+    if (n < 0) {
+      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        continue;
+      }
+      break;
+    }
+    if (n == 0) break;
+
+    ring.insert(ring.end(), chunk.begin(), chunk.begin() + n);
     if (ring.size() > kMaxFrameBytes) {
       ring.clear();
       scanOffset = 0;
@@ -304,9 +375,23 @@ void MjpegCastServer::mjpegPullLoop(std::string streamUrl) {
 
 void MjpegCastServer::acceptLoop() {
   while (running_.load()) {
+    int lfd = listenFd_;
+    if (lfd < 0) break;
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(lfd, &rfds);
+    timeval tv{};
+    tv.tv_sec = 0;
+    tv.tv_usec = 200000;  // 200 ms: evita bloqueo infinito en nsysnet al salir con HOME
+    int ready = select(lfd + 1, &rfds, nullptr, nullptr, &tv);
+    if (!running_.load()) break;
+    if (ready <= 0 || !FD_ISSET(lfd, &rfds)) {
+      continue;
+    }
+
     sockaddr_in clientAddr{};
     socklen_t clientLen = sizeof(clientAddr);
-    int clientFd = accept(listenFd_, reinterpret_cast<sockaddr*>(&clientAddr), &clientLen);
+    int clientFd = accept(lfd, reinterpret_cast<sockaddr*>(&clientAddr), &clientLen);
     if (clientFd < 0) {
       continue;
     }
@@ -320,13 +405,13 @@ void MjpegCastServer::acceptLoop() {
 void MjpegCastServer::handleClient(int clientFd) {
   std::string rawBuf;
   rawBuf.reserve(4096);
-  char tmp[4096];
+  std::vector<char> tmp(4096);
   size_t headerEnd = std::string::npos;
 
   while (rawBuf.size() < 8192) {
-    ssize_t n = recv(clientFd, tmp, sizeof(tmp), 0);
+    ssize_t n = recv(clientFd, tmp.data(), tmp.size(), 0);
     if (n <= 0) return;
-    rawBuf.append(tmp, static_cast<size_t>(n));
+    rawBuf.append(tmp.data(), static_cast<size_t>(n));
     headerEnd = rawBuf.find("\r\n\r\n");
     if (headerEnd != std::string::npos) {
       break;
@@ -350,6 +435,21 @@ void MjpegCastServer::handleClient(int clientFd) {
     return;
   }
 
+  if (method == "GET" && path.rfind("/play?url=", 0) == 0) {
+    std::string targetUrl = urlDecode(path.substr(10));
+    if (!targetUrl.empty()) {
+      stopMjpegPull();
+      {
+        std::lock_guard<std::mutex> lock(webCmdMutex_);
+        pendingPlayUrl_ = targetUrl;
+        hasPendingPlay_ = true;
+        pendingStopAll_ = false;
+      }
+      sendOkResponse(clientFd, "Iniciando stream H.264 por hardware...");
+      return;
+    }
+  }
+
   if (method == "GET" && path.rfind("/watch?url=", 0) == 0) {
     std::string targetUrl = urlDecode(path.substr(11));
     startMjpegPull(targetUrl);
@@ -359,6 +459,12 @@ void MjpegCastServer::handleClient(int clientFd) {
 
   if (method == "GET" && path == "/stop") {
     stopMjpegPull();
+    {
+      std::lock_guard<std::mutex> lock(webCmdMutex_);
+      pendingPlayUrl_.clear();
+      hasPendingPlay_ = false;
+      pendingStopAll_ = true;
+    }
     sendOkResponse(clientFd, "Flujo detenido");
     return;
   }
@@ -398,29 +504,42 @@ void MjpegCastServer::sendWebSenderPage(int clientFd) {
     ipCopy = localIp_;
   }
 
+  std::string h264Card;
+  if (AppConfig::kEnableFfmpegAv) {
+    h264Card =
+        "<div class='box'><h3>1. Stream H.264 / Video en vivo (Hardware h264_wiiu)</h3>"
+        "<p style='font-size:13px;color:#cbd5e1'>Envía HTTP MPEG-TS, HLS (.m3u8), MP4 directo o flujo TCP H.264 (OBS/FFmpeg):</p>"
+        "<input id='h' type='text' placeholder='http://192.168.1.25:8080/live.ts  o  tcp://192.168.1.25:9000'/>"
+        "<button onclick='playHw()'>Reproducir H.264</button>"
+        "<button class='sec' onclick='stopStream()'>Detener</button></div>";
+  }
+
   const std::string html =
       "<!doctype html><html lang='es'><head><meta charset='utf-8'/>"
       "<meta name='viewport' content='width=device-width,initial-scale=1'/>"
       "<title>" + std::string(AppConfig::kAppName) + "</title>"
-      "<style>body{font-family:system-ui;background:#0f172a;color:#f8fafc;padding:20px;max-width:480px;margin:auto;}"
-      ".box{background:#1e293b;padding:16px;border-radius:12px;margin:14px 0;}"
+      "<style>body{font-family:system-ui;background:#0f172a;color:#f8fafc;padding:20px;max-width:520px;margin:auto;}"
+      ".box{background:#1e293b;padding:16px;border-radius:12px;margin:14px 0;border:1px solid #334155;}"
       "input[type=text]{width:100%;box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;margin:8px 0;}"
       "button{background:#009ac7;color:#fff;border:0;padding:11px 16px;border-radius:8px;font-weight:600;cursor:pointer;margin-right:8px;}"
       ".sec{background:#334155;}</style></head><body>"
       "<h2>" + std::string(AppConfig::kAppName) + " en Wii U</h2>"
-      "<p style='color:#94a3b8'>Consola detectada en <strong>" + ipCopy + "</strong></p>"
-      "<div class='box'><h3>1. Pantalla en vivo (Screen Stream Android)</h3>"
+      "<p style='color:#94a3b8'>Consola lista en <strong>" + ipCopy + "</strong></p>" +
+      h264Card +
+      "<div class='box'><h3>2. Pantalla en vivo MJPEG (Screen Stream Android)</h3>"
       "<p style='font-size:13px;color:#cbd5e1'>Pega la URL MJPEG de la app Screen Stream over HTTP:</p>"
       "<input id='u' type='text' placeholder='http://192.168.1.25:8080/stream.mjpeg'/>"
-      "<button onclick='watch()'>Conectar en vivo</button>"
+      "<button onclick='watch()'>Conectar MJPEG</button>"
       "<button class='sec' onclick='stopStream()'>Detener</button></div>"
-      "<div class='box'><h3>2. Enviar foto o captura rápida</h3>"
+      "<div class='box'><h3>3. Enviar foto o captura rápida</h3>"
       "<input id='f' type='file' accept='image/*'/><br/><br/>"
       "<button onclick='sendImg()'>Enviar a Wii U</button></div>"
       "<p id='st' style='font-size:13px;color:#38bdf8'></p>"
       "<script>"
+      "async function playHw(){const h=document.getElementById('h').value.trim();if(!h)return;"
+      "await fetch('/play?url='+encodeURIComponent(h));document.getElementById('st').textContent='Abriendo H.264 en Wii U: '+h;}"
       "async function watch(){const u=document.getElementById('u').value.trim();if(!u)return;"
-      "await fetch('/watch?url='+encodeURIComponent(u));document.getElementById('st').textContent='Conectando a '+u;}"
+      "await fetch('/watch?url='+encodeURIComponent(u));document.getElementById('st').textContent='Conectando MJPEG a '+u;}"
       "async function stopStream(){await fetch('/stop');document.getElementById('st').textContent='Transmisión detenida';}"
       "async function sendImg(){const f=document.getElementById('f').files[0];if(!f)return;"
       "const b=await f.arrayBuffer();await fetch('/frame',{method:'POST',body:b});"
@@ -466,6 +585,19 @@ bool MjpegCastServer::popLatestFrame(FrameSnapshot& outFrame, uint64_t lastSeenS
   outFrame.sequence = latestFrame_.sequence;
   outFrame.sourceLabel = latestFrame_.sourceLabel;
   outFrame.jpegData.swap(latestFrame_.jpegData);
+  return true;
+}
+
+bool MjpegCastServer::popPendingStreamUrl(std::string& outUrl, bool& outStopRequested) {
+  std::lock_guard<std::mutex> lock(webCmdMutex_);
+  if (!hasPendingPlay_ && !pendingStopAll_) {
+    return false;
+  }
+  outUrl = std::move(pendingPlayUrl_);
+  pendingPlayUrl_.clear();
+  outStopRequested = pendingStopAll_;
+  hasPendingPlay_ = false;
+  pendingStopAll_ = false;
   return true;
 }
 

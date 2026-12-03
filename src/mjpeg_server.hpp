@@ -1,10 +1,11 @@
 #pragma once
 
+#include <pthread.h>
+
 #include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace aromacast {
@@ -28,11 +29,14 @@ class MjpegCastServer {
   void stopMjpegPull();
 
   bool popLatestFrame(FrameSnapshot& outFrame, uint64_t lastSeenSeq);
+  bool popPendingStreamUrl(std::string& outUrl, bool& outStopRequested);
   bool isClientConnected() const { return clientConnected_.load(); }
   uint32_t framesReceived() const { return framesReceived_.load(); }
   std::string activeSourceUrl();
 
  private:
+  static void* acceptThreadEntry(void* arg);
+  static void* pullThreadEntry(void* arg);
   void acceptLoop();
   void handleClient(int clientFd);
   void mjpegPullLoop(std::string streamUrl);
@@ -48,13 +52,20 @@ class MjpegCastServer {
   std::atomic<bool> running_{false};
   std::atomic<bool> clientConnected_{false};
   std::atomic<uint32_t> framesReceived_{0};
-  std::thread worker_;
+  pthread_t worker_{};
+  bool workerStarted_ = false;
 
   std::atomic<bool> pullRunning_{false};
   int pullFd_ = -1;
-  std::thread pullWorker_;
+  pthread_t pullWorker_{};
+  bool pullWorkerStarted_ = false;
   std::mutex pullUrlMutex_;
   std::string activePullUrl_;
+
+  std::mutex webCmdMutex_;
+  std::string pendingPlayUrl_;
+  bool hasPendingPlay_ = false;
+  bool pendingStopAll_ = false;
 
   std::mutex frameMutex_;
   FrameSnapshot latestFrame_;

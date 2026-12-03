@@ -36,8 +36,10 @@ void VideoRenderer::loadWiiUSystemFonts() {
 }
 
 bool VideoRenderer::init() {
-  if (SDL_Init(SDL_INIT_VIDEO) != 0) {
-    return false;
+  if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) != 0) {
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+      return false;
+    }
   }
 
   IMG_Init(IMG_INIT_JPG | IMG_INIT_PNG);
@@ -57,7 +59,20 @@ bool VideoRenderer::init() {
   SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
   renderer_ = SDL_CreateRenderer(
       window_, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
-  return renderer_ != nullptr;
+  if (!renderer_) return false;
+
+  // Inspeccionar los formatos NATIVOS de hardware GX2 en SDL_GetRendererInfo
+  // (SDL_CreateTexture siempre devuelve exito en NV12/IYUV usando un conversor software lento en el hilo principal).
+  SDL_RendererInfo rInfo{};
+  if (SDL_GetRendererInfo(renderer_, &rInfo) == 0) {
+    for (Uint32 i = 0; i < rInfo.num_texture_formats; ++i) {
+      const Uint32 fmt = rInfo.texture_formats[i];
+      if (fmt == SDL_PIXELFORMAT_NV12) supportsNv12_ = true;
+      if (fmt == SDL_PIXELFORMAT_IYUV) supportsIyuv_ = true;
+      if (fmt == SDL_PIXELFORMAT_RGB565) supportsRgb565_ = true;
+    }
+  }
+  return true;
 }
 
 void VideoRenderer::shutdown() {
@@ -139,6 +154,60 @@ void VideoRenderer::updateHudCache(const std::string& statusLine) {
   SDL_FreeSurface(surf);
 }
 
+bool VideoRenderer::uploadRgbaFrame(
+    int width,
+    int height,
+    const uint8_t* rgbaPixels,
+    int pitch) {
+  if (!renderer_ || width <= 0 || height <= 0 || !rgbaPixels || pitch <= 0) {
+    return false;
+  }
+
+  if (!frameTexture_ || textureKind_ != FrameTextureKind::RgbaStreaming ||
+      frameW_ != width || frameH_ != height) {
+    clearFrame();
+    frameTexture_ = SDL_CreateTexture(
+        renderer_,
+        SDL_PIXELFORMAT_RGBA32,
+        SDL_TEXTUREACCESS_STREAMING,
+        width,
+        height);
+    if (!frameTexture_) return false;
+    frameW_ = width;
+    frameH_ = height;
+    textureKind_ = FrameTextureKind::RgbaStreaming;
+  }
+
+  return SDL_UpdateTexture(frameTexture_, nullptr, rgbaPixels, pitch) == 0;
+}
+
+bool VideoRenderer::uploadRgb565Frame(
+    int width,
+    int height,
+    const uint8_t* rgb565Pixels,
+    int pitch) {
+  if (!renderer_ || width <= 0 || height <= 0 || !rgb565Pixels || pitch <= 0) {
+    return false;
+  }
+
+  if (!frameTexture_ || textureKind_ != FrameTextureKind::Rgb565Streaming ||
+      frameW_ != width || frameH_ != height) {
+    clearFrame();
+    frameTexture_ = SDL_CreateTexture(
+        renderer_,
+        SDL_PIXELFORMAT_RGB565,
+        SDL_TEXTUREACCESS_STREAMING,
+        width,
+        height);
+    if (!frameTexture_) return false;
+    frameW_ = width;
+    frameH_ = height;
+    textureKind_ = FrameTextureKind::Rgb565Streaming;
+  }
+
+  return SDL_UpdateTexture(frameTexture_, nullptr, rgb565Pixels, pitch) == 0;
+}
+
 bool VideoRenderer::uploadJpegFrame(const std::vector<uint8_t>& jpegBytes) {
   if (jpegBytes.empty() || !renderer_) return false;
 
@@ -155,26 +224,11 @@ bool VideoRenderer::uploadJpegFrame(const std::vector<uint8_t>& jpegBytes) {
     if (!rgbaSurf) return false;
   }
 
-  // Reutilizar textura streaming GX2 para no crear/destruir texturas GPU cada frame
-  if (!frameTexture_ || textureKind_ != FrameTextureKind::RgbaStreaming ||
-      frameW_ != rgbaSurf->w || frameH_ != rgbaSurf->h) {
-    clearFrame();
-    frameTexture_ = SDL_CreateTexture(
-        renderer_,
-        SDL_PIXELFORMAT_RGBA32,
-        SDL_TEXTUREACCESS_STREAMING,
-        rgbaSurf->w,
-        rgbaSurf->h);
-    if (!frameTexture_) {
-      SDL_FreeSurface(rgbaSurf);
-      return false;
-    }
-    frameW_ = rgbaSurf->w;
-    frameH_ = rgbaSurf->h;
-    textureKind_ = FrameTextureKind::RgbaStreaming;
-  }
-
-  bool ok = (SDL_UpdateTexture(frameTexture_, nullptr, rgbaSurf->pixels, rgbaSurf->pitch) == 0);
+  bool ok = uploadRgbaFrame(
+      rgbaSurf->w,
+      rgbaSurf->h,
+      static_cast<const uint8_t*>(rgbaSurf->pixels),
+      rgbaSurf->pitch);
   SDL_FreeSurface(rgbaSurf);
   return ok;
 }
@@ -252,7 +306,8 @@ void VideoRenderer::renderStandby(
     const std::string& localIp,
     const std::string& dlnaStatus,
     const std::string& dlnaUri,
-    uint32_t framesReceived) {
+    uint32_t framesReceived,
+    int volume) {
   if (!renderer_) return;
 
   const int w = AppConfig::kOutputWidth;
@@ -297,9 +352,11 @@ void VideoRenderer::renderStandby(
   }
 
   std::ostringstream infoLine;
-  infoLine << "UPnP Puerto " << AppConfig::kUpnpPort
+  infoLine << "UPnP " << AppConfig::kUpnpPort
            << "  |  Estado: " << dlnaStatus
-           << "  |  Motor: " << (AppConfig::kEnableFfmpegAv ? "FFmpeg Video+Audio" : "MJPEG Ligero");
+           << "  |  Vol: " << volume << "%"
+           << "  |  GX2: " << videoBackendLabel()
+           << "  |  " << (AppConfig::kEnableFfmpegAv ? "H.264 HW + Audio" : "MJPEG Ligero");
   drawText(infoLine.str(), cx, card.y + 240, fontSmall_, white, true);
 
   if (!dlnaUri.empty()) {
@@ -307,7 +364,7 @@ void VideoRenderer::renderStandby(
     drawText("Ultimo medio DLNA: " + shortUri, cx, card.y + 284, fontSmall_, sky, true);
   } else {
     std::ostringstream hintLine;
-    hintLine << "Abre BubbleUPnP, Web Video Caster o VLC en tu Android y elige esta Wii U  ("
+    hintLine << "Abre BubbleUPnP, Web Video Caster, VLC o el portal web de arriba  ("
              << framesReceived << " frames)";
     drawText(hintLine.str(), cx, card.y + 284, fontSmall_, muted, true);
   }
@@ -317,7 +374,7 @@ void VideoRenderer::renderStandby(
   SDL_RenderFillRect(renderer_, &divider);
 
   drawText(
-      "A: Pausar   |   B: Detener   |   X: Rotar   |   Y: HUD   |   Arriba/Abajo: Volumen   |   HOME: Salir",
+      "A: Pausar  |  B: Detener  |  L/R: +/-15s  |  -: Turbo  |  Arriba/Abajo: Vol  |  HOME o ZL+ZR: Salir",
       cx,
       card.y + card.h - 52,
       fontSmall_,
@@ -330,6 +387,7 @@ void VideoRenderer::renderStandby(
 void VideoRenderer::renderAudioOnly(
     const std::string& localIp,
     const std::string& mediaUrl,
+    const std::string& statusHint,
     double elapsedSec,
     double durationSec,
     int volume,
@@ -347,7 +405,10 @@ void VideoRenderer::renderAudioOnly(
   const SDL_Color sky{56, 189, 248, 255};
   const SDL_Color muted{168, 188, 206, 255};
 
-  drawText(paused ? "Audio DLNA en pausa" : "Reproduciendo audio DLNA", cx, h / 2 - 110, fontTitle_, white, true);
+  const std::string heading = paused
+      ? "Audio DLNA en pausa"
+      : (statusHint.empty() ? "Reproduciendo audio DLNA" : statusHint);
+  drawText(heading, cx, h / 2 - 110, fontTitle_, white, true);
 
   std::string label = mediaUrl.size() > 68 ? ("..." + mediaUrl.substr(mediaUrl.size() - 65)) : mediaUrl;
   drawText(label, cx, h / 2 - 36, fontBody_, sky, true);
@@ -456,6 +517,13 @@ std::string VideoRenderer::aspectLabel() const {
   if (aspectFit_ == AspectFit::Fill) return "Rellenar";
   if (aspectFit_ == AspectFit::Original) return "Original";
   return "Ajustar";
+}
+
+std::string VideoRenderer::videoBackendLabel() const {
+  if (supportsNv12_) return "NV12";
+  if (supportsIyuv_) return "IYUV";
+  if (supportsRgb565_) return "RGB565";
+  return "RGBA32";
 }
 
 }  // namespace aromacast

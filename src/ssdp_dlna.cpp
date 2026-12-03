@@ -3,15 +3,19 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
+#include <vector>
 
 namespace aromacast {
 
@@ -51,6 +55,10 @@ bool DlnaMediaRenderer::start(uint16_t upnpPort, const std::string& localIp) {
 
   int reuse = 1;
   setsockopt(ssdpFd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+  timeval ssdpTv{};
+  ssdpTv.tv_sec = 1;
+  ssdpTv.tv_usec = 0;
+  setsockopt(ssdpFd_, SOL_SOCKET, SO_RCVTIMEO, &ssdpTv, sizeof(ssdpTv));
 
   sockaddr_in ssdpAddr{};
   ssdpAddr.sin_family = AF_INET;
@@ -72,6 +80,7 @@ bool DlnaMediaRenderer::start(uint16_t upnpPort, const std::string& localIp) {
   }
 
   setsockopt(httpFd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+  setsockopt(httpFd_, SOL_SOCKET, SO_RCVTIMEO, &ssdpTv, sizeof(ssdpTv));
 
   sockaddr_in httpAddr{};
   httpAddr.sin_family = AF_INET;
@@ -96,6 +105,9 @@ bool DlnaMediaRenderer::start(uint16_t upnpPort, const std::string& localIp) {
 
 void DlnaMediaRenderer::stop() {
   running_.store(false);
+  if (ssdpThread_.joinable()) ssdpThread_.join();
+  if (beaconThread_.joinable()) beaconThread_.join();
+  if (httpThread_.joinable()) httpThread_.join();
   if (ssdpFd_ >= 0) {
     close(ssdpFd_);
     ssdpFd_ = -1;
@@ -105,9 +117,6 @@ void DlnaMediaRenderer::stop() {
     close(httpFd_);
     httpFd_ = -1;
   }
-  if (ssdpThread_.joinable()) ssdpThread_.join();
-  if (beaconThread_.joinable()) beaconThread_.join();
-  if (httpThread_.joinable()) httpThread_.join();
 }
 
 void DlnaMediaRenderer::sendSsdpAliveAnnouncement() {
@@ -130,6 +139,7 @@ void DlnaMediaRenderer::sendSsdpAliveAnnouncement() {
       "urn:schemas-upnp-org:device:MediaRenderer:1",
       "urn:schemas-upnp-org:service:AVTransport:1",
       "urn:schemas-upnp-org:service:RenderingControl:1",
+      "urn:schemas-upnp-org:service:ConnectionManager:1",
   };
 
   for (const char* nt : targets) {
@@ -156,8 +166,8 @@ void DlnaMediaRenderer::sendSsdpAliveAnnouncement() {
 void DlnaMediaRenderer::ssdpBeaconLoop() {
   int ticks = 0;
   while (running_.load()) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    if (++ticks >= 50) {  // Reanunciar cada 25 segundos en la LAN
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    if (++ticks >= 250) {  // Reanunciar cada 25 segundos en la LAN
       ticks = 0;
       sendSsdpAliveAnnouncement();
     }
@@ -165,21 +175,34 @@ void DlnaMediaRenderer::ssdpBeaconLoop() {
 }
 
 void DlnaMediaRenderer::ssdpDiscoveryLoop() {
-  char buf[1536];
+  std::vector<char> buf(1536);
   while (running_.load()) {
+    int sfd = ssdpFd_;
+    if (sfd < 0) break;
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(sfd, &rfds);
+    timeval tv{};
+    tv.tv_sec = 0;
+    tv.tv_usec = 200000;
+    int ready = select(sfd + 1, &rfds, nullptr, nullptr, &tv);
+    if (!running_.load()) break;
+    if (ready <= 0 || !FD_ISSET(sfd, &rfds)) continue;
+
     sockaddr_in sender{};
     socklen_t senderLen = sizeof(sender);
     ssize_t n = recvfrom(
-        ssdpFd_, buf, sizeof(buf) - 1, 0, reinterpret_cast<sockaddr*>(&sender), &senderLen);
+        sfd, buf.data(), buf.size() - 1, 0, reinterpret_cast<sockaddr*>(&sender), &senderLen);
     if (n <= 0) continue;
-    buf[n] = '\0';
+    buf[static_cast<size_t>(n)] = '\0';
 
-    std::string req(buf);
+    std::string req(buf.data(), static_cast<size_t>(n));
     if (req.find("M-SEARCH") == std::string::npos) continue;
 
     if (req.find("MediaRenderer:1") != std::string::npos ||
         req.find("AVTransport:1") != std::string::npos ||
         req.find("RenderingControl:1") != std::string::npos ||
+        req.find("ConnectionManager:1") != std::string::npos ||
         req.find("ssdp:all") != std::string::npos ||
         req.find("upnp:rootdevice") != std::string::npos) {
       std::string ipCopy;
@@ -192,6 +215,7 @@ void DlnaMediaRenderer::ssdpDiscoveryLoop() {
       const char* replyTypes[] = {
           "urn:schemas-upnp-org:device:MediaRenderer:1",
           "urn:schemas-upnp-org:service:AVTransport:1",
+          "urn:schemas-upnp-org:service:ConnectionManager:1",
       };
 
       for (const char* st : replyTypes) {
@@ -219,10 +243,26 @@ void DlnaMediaRenderer::ssdpDiscoveryLoop() {
 
 void DlnaMediaRenderer::upnpHttpLoop() {
   while (running_.load()) {
+    int hfd = httpFd_;
+    if (hfd < 0) break;
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(hfd, &rfds);
+    timeval tv{};
+    tv.tv_sec = 0;
+    tv.tv_usec = 200000;
+    int ready = select(hfd + 1, &rfds, nullptr, nullptr, &tv);
+    if (!running_.load()) break;
+    if (ready <= 0 || !FD_ISSET(hfd, &rfds)) continue;
+
     sockaddr_in client{};
     socklen_t len = sizeof(client);
-    int fd = accept(httpFd_, reinterpret_cast<sockaddr*>(&client), &len);
+    int fd = accept(hfd, reinterpret_cast<sockaddr*>(&client), &len);
     if (fd < 0) continue;
+    timeval rtv{};
+    rtv.tv_sec = 2;
+    rtv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
     handleUpnpRequest(fd);
     close(fd);
   }
@@ -231,14 +271,14 @@ void DlnaMediaRenderer::upnpHttpLoop() {
 void DlnaMediaRenderer::handleUpnpRequest(int clientFd) {
   std::string req;
   req.reserve(4096);
-  char buf[2048];
+  std::vector<char> buf(2048);
   size_t expectedBody = 0;
   size_t headerEnd = std::string::npos;
 
   while (req.size() < 16384) {
-    ssize_t n = recv(clientFd, buf, sizeof(buf), 0);
+    ssize_t n = recv(clientFd, buf.data(), buf.size(), 0);
     if (n <= 0) break;
-    req.append(buf, static_cast<size_t>(n));
+    req.append(buf.data(), static_cast<size_t>(n));
     if (headerEnd == std::string::npos) {
       headerEnd = req.find("\r\n\r\n");
       if (headerEnd != std::string::npos) {
@@ -264,14 +304,63 @@ void DlnaMediaRenderer::handleUpnpRequest(int clientFd) {
     body = buildAvTransportScpdXml();
   } else if (req.find("GET /RenderingControl/scpd.xml") != std::string::npos) {
     body = buildRenderingControlScpdXml();
+  } else if (req.find("GET /ConnectionManager/scpd.xml") != std::string::npos) {
+    body = buildConnectionManagerScpdXml();
+  } else if (req.find("#GetProtocolInfo") != std::string::npos) {
+    // Anunciar exclusivamente codecs soportados por hardware/software de Wii U (H.264/AVC + AAC/MP3/FLAC/JPEG)
+    // para que apps como BubbleUPnP, Jellyfin o Web Video Caster NO envien HEVC/H.265 ni VP9.
+    const std::string sinkProtocols =
+        "http-get:*:video/mp4:DLNA.ORG_PN=AVC_MP4_HP_HD_AAC;DLNA.ORG_OP=01,"
+        "http-get:*:video/mp4:*,"
+        "http-get:*:video/x-matroska:*,"
+        "http-get:*:video/mpeg:*,"
+        "http-get:*:video/mp2t:*,"
+        "http-get:*:application/vnd.apple.mpegurl:*,"
+        "http-get:*:audio/mpeg:*,"
+        "http-get:*:audio/mp4:*,"
+        "http-get:*:audio/aac:*,"
+        "http-get:*:audio/flac:*,"
+        "http-get:*:image/jpeg:*";
+    body =
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+        "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">"
+        "<s:Body><u:GetProtocolInfoResponse xmlns:u=\"urn:schemas-upnp-org:service:ConnectionManager:1\">"
+        "<Source></Source><Sink>" + sinkProtocols + "</Sink>"
+        "</u:GetProtocolInfoResponse></s:Body></s:Envelope>";
+  } else if (req.find("#GetCurrentConnectionIDs") != std::string::npos) {
+    body =
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+        "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">"
+        "<s:Body><u:GetCurrentConnectionIDsResponse xmlns:u=\"urn:schemas-upnp-org:service:ConnectionManager:1\">"
+        "<ConnectionIDs>0</ConnectionIDs>"
+        "</u:GetCurrentConnectionIDsResponse></s:Body></s:Envelope>";
+  } else if (req.find("#GetCurrentConnectionInfo") != std::string::npos) {
+    body =
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+        "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">"
+        "<s:Body><u:GetCurrentConnectionInfoResponse xmlns:u=\"urn:schemas-upnp-org:service:ConnectionManager:1\">"
+        "<RcsID>0</RcsID><AVTransportID>0</AVTransportID>"
+        "<ProtocolInfo></ProtocolInfo><PeerConnectionManager></PeerConnectionManager>"
+        "<PeerConnectionID>-1</PeerConnectionID><Direction>Input</Direction><Status>OK</Status>"
+        "</u:GetCurrentConnectionInfoResponse></s:Body></s:Envelope>";
+  } else if (req.find("SetNextAVTransportURI") != std::string::npos) {
+    body =
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+        "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+        "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
+        "<s:Body><u:SetNextAVTransportURIResponse xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\"/>"
+        "</s:Body></s:Envelope>";
   } else if (req.find("SetAVTransportURI") != std::string::npos) {
     std::string uri = decodeXmlEntities(extractXmlTag(req, "CurrentURI"));
-    {
+    if (!uri.empty()) {
       std::lock_guard<std::mutex> lock(stateMutex_);
-      state_.currentUri = uri;
-      state_.transportState = "PLAYING";
-      state_.uriRevision += 1;
-      state_.commandRevision += 1;
+      const bool sameActiveUri = (uri == state_.currentUri && state_.transportState == "PLAYING");
+      if (!sameActiveUri) {
+        state_.currentUri = uri;
+        state_.transportState = "PLAYING";
+        state_.uriRevision += 1;
+        state_.commandRevision += 1;
+      }
     }
     body =
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
@@ -297,6 +386,33 @@ void DlnaMediaRenderer::handleUpnpRequest(int clientFd) {
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
         "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">"
         "<s:Body><u:StopResponse xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\"/></s:Body></s:Envelope>";
+  } else if (req.find("#Seek") != std::string::npos) {
+    std::string target = extractXmlTag(req, "Target");
+    double targetSec = parseDlnaTime(target);
+    if (targetSec >= 0.0) {
+      std::lock_guard<std::mutex> lock(stateMutex_);
+      state_.seekTargetSec = targetSec;
+      state_.seekRevision += 1;
+    }
+    body =
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+        "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">"
+        "<s:Body><u:SeekResponse xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\"/></s:Body></s:Envelope>";
+  } else if (req.find("#GetMediaInfo") != std::string::npos) {
+    DlnaMediaState st = getState();
+    const std::string safeUri = escapeXmlEntities(st.currentUri);
+    body =
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+        "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">"
+        "<s:Body><u:GetMediaInfoResponse xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\">"
+        "<NrTracks>1</NrTracks>"
+        "<MediaDuration>" + formatDlnaTime(st.durationSec) + "</MediaDuration>"
+        "<CurrentURI>" + safeUri + "</CurrentURI>"
+        "<CurrentURIMetaData></CurrentURIMetaData>"
+        "<NextURI></NextURI><NextURIMetaData></NextURIMetaData>"
+        "<PlayMedium>NETWORK</PlayMedium><RecordMedium>NOT_IMPLEMENTED</RecordMedium>"
+        "<WriteStatus>NOT_IMPLEMENTED</WriteStatus>"
+        "</u:GetMediaInfoResponse></s:Body></s:Envelope>";
   } else if (req.find("#GetTransportInfo") != std::string::npos) {
     DlnaMediaState st = getState();
     body =
@@ -308,6 +424,7 @@ void DlnaMediaRenderer::handleUpnpRequest(int clientFd) {
         "</u:GetTransportInfoResponse></s:Body></s:Envelope>";
   } else if (req.find("#GetPositionInfo") != std::string::npos) {
     DlnaMediaState st = getState();
+    const std::string safeUri = escapeXmlEntities(st.currentUri);
     body =
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
         "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">"
@@ -315,7 +432,7 @@ void DlnaMediaRenderer::handleUpnpRequest(int clientFd) {
         "<Track>1</Track>"
         "<TrackDuration>" + formatDlnaTime(st.durationSec) + "</TrackDuration>"
         "<TrackMetaData></TrackMetaData>"
-        "<TrackURI>" + st.currentUri + "</TrackURI>"
+        "<TrackURI>" + safeUri + "</TrackURI>"
         "<RelTime>" + formatDlnaTime(st.elapsedSec) + "</RelTime>"
         "<AbsTime>" + formatDlnaTime(st.elapsedSec) + "</AbsTime>"
         "<RelCount>0</RelCount><AbsCount>0</AbsCount>"
@@ -397,6 +514,13 @@ std::string DlnaMediaRenderer::buildDeviceDescriptionXml() const {
       << "<controlURL>/RenderingControl/control</controlURL>"
       << "<eventSubURL>/RenderingControl/event</eventSubURL>"
       << "</service>"
+      << "<service>"
+      << "<serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType>"
+      << "<serviceId>urn:upnp-org:serviceId:ConnectionManager</serviceId>"
+      << "<SCPDURL>/ConnectionManager/scpd.xml</SCPDURL>"
+      << "<controlURL>/ConnectionManager/control</controlURL>"
+      << "<eventSubURL>/ConnectionManager/event</eventSubURL>"
+      << "</service>"
       << "</serviceList></device></root>";
   return xml.str();
 }
@@ -421,6 +545,16 @@ std::string DlnaMediaRenderer::buildAvTransportScpdXml() const {
          "<action><name>Stop</name><argumentList>"
          "<argument><name>InstanceID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable></argument>"
          "</argumentList></action>"
+         "<action><name>Seek</name><argumentList>"
+         "<argument><name>InstanceID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable></argument>"
+         "<argument><name>Unit</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_SeekMode</relatedStateVariable></argument>"
+         "<argument><name>Target</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_SeekTarget</relatedStateVariable></argument>"
+         "</argumentList></action>"
+         "<action><name>GetMediaInfo</name><argumentList>"
+         "<argument><name>InstanceID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable></argument>"
+         "<argument><name>MediaDuration</name><direction>out</direction><relatedStateVariable>CurrentTrackDuration</relatedStateVariable></argument>"
+         "<argument><name>CurrentURI</name><direction>out</direction><relatedStateVariable>AVTransportURI</relatedStateVariable></argument>"
+         "</argumentList></action>"
          "<action><name>GetTransportInfo</name><argumentList>"
          "<argument><name>InstanceID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable></argument>"
          "<argument><name>CurrentTransportState</name><direction>out</direction><relatedStateVariable>TransportState</relatedStateVariable></argument>"
@@ -433,6 +567,8 @@ std::string DlnaMediaRenderer::buildAvTransportScpdXml() const {
          "</actionList>"
          "<serviceStateTable>"
          "<stateVariable sendEvents=\"no\"><name>A_ARG_TYPE_InstanceID</name><dataType>ui4</dataType></stateVariable>"
+         "<stateVariable sendEvents=\"no\"><name>A_ARG_TYPE_SeekMode</name><dataType>string</dataType></stateVariable>"
+         "<stateVariable sendEvents=\"no\"><name>A_ARG_TYPE_SeekTarget</name><dataType>string</dataType></stateVariable>"
          "<stateVariable sendEvents=\"no\"><name>AVTransportURI</name><dataType>string</dataType></stateVariable>"
          "<stateVariable sendEvents=\"no\"><name>AVTransportURIMetaData</name><dataType>string</dataType></stateVariable>"
          "<stateVariable sendEvents=\"no\"><name>TransportPlaySpeed</name><dataType>string</dataType></stateVariable>"
@@ -476,6 +612,32 @@ std::string DlnaMediaRenderer::buildRenderingControlScpdXml() const {
          "</serviceStateTable></scpd>";
 }
 
+std::string DlnaMediaRenderer::buildConnectionManagerScpdXml() const {
+  return "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+         "<scpd xmlns=\"urn:schemas-upnp-org:service-1-0\">"
+         "<specVersion><major>1</major><minor>0</minor></specVersion>"
+         "<actionList>"
+         "<action><name>GetProtocolInfo</name><argumentList>"
+         "<argument><name>Source</name><direction>out</direction><relatedStateVariable>SourceProtocolInfo</relatedStateVariable></argument>"
+         "<argument><name>Sink</name><direction>out</direction><relatedStateVariable>SinkProtocolInfo</relatedStateVariable></argument>"
+         "</argumentList></action>"
+         "<action><name>GetCurrentConnectionIDs</name><argumentList>"
+         "<argument><name>ConnectionIDs</name><direction>out</direction><relatedStateVariable>CurrentConnectionIDs</relatedStateVariable></argument>"
+         "</argumentList></action>"
+         "<action><name>GetCurrentConnectionInfo</name><argumentList>"
+         "<argument><name>ConnectionID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_ConnectionID</relatedStateVariable></argument>"
+         "<argument><name>Status</name><direction>out</direction><relatedStateVariable>A_ARG_TYPE_ConnectionStatus</relatedStateVariable></argument>"
+         "</argumentList></action>"
+         "</actionList>"
+         "<serviceStateTable>"
+         "<stateVariable sendEvents=\"no\"><name>SourceProtocolInfo</name><dataType>string</dataType></stateVariable>"
+         "<stateVariable sendEvents=\"no\"><name>SinkProtocolInfo</name><dataType>string</dataType></stateVariable>"
+         "<stateVariable sendEvents=\"no\"><name>CurrentConnectionIDs</name><dataType>string</dataType></stateVariable>"
+         "<stateVariable sendEvents=\"no\"><name>A_ARG_TYPE_ConnectionID</name><dataType>i4</dataType></stateVariable>"
+         "<stateVariable sendEvents=\"no\"><name>A_ARG_TYPE_ConnectionStatus</name><dataType>string</dataType></stateVariable>"
+         "</serviceStateTable></scpd>";
+}
+
 std::string DlnaMediaRenderer::extractXmlTag(const std::string& xml, const std::string& tag) const {
   const std::string open = "<" + tag + ">";
   const std::string close = "</" + tag + ">";
@@ -502,6 +664,21 @@ std::string DlnaMediaRenderer::decodeXmlEntities(const std::string& in) const {
   return out;
 }
 
+std::string DlnaMediaRenderer::escapeXmlEntities(const std::string& in) const {
+  std::string out;
+  out.reserve(in.size() + 16);
+  for (char c : in) {
+    switch (c) {
+      case '&': out += "&amp;"; break;
+      case '<': out += "&lt;"; break;
+      case '>': out += "&gt;"; break;
+      case '"': out += "&quot;"; break;
+      default: out.push_back(c); break;
+    }
+  }
+  return out;
+}
+
 std::string DlnaMediaRenderer::formatDlnaTime(double seconds) const {
   int total = std::max(0, static_cast<int>(seconds));
   int h = total / 3600;
@@ -510,6 +687,17 @@ std::string DlnaMediaRenderer::formatDlnaTime(double seconds) const {
   char buf[32];
   std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d", h, m, s);
   return std::string(buf);
+}
+
+double DlnaMediaRenderer::parseDlnaTime(const std::string& hhmmss) const {
+  int h = 0, m = 0, s = 0;
+  if (std::sscanf(hhmmss.c_str(), "%d:%d:%d", &h, &m, &s) == 3) {
+    return std::max(0.0, static_cast<double>(h * 3600 + m * 60 + s));
+  }
+  if (std::sscanf(hhmmss.c_str(), "%d:%d", &m, &s) == 2) {
+    return std::max(0.0, static_cast<double>(m * 60 + s));
+  }
+  return -1.0;
 }
 
 DlnaMediaState DlnaMediaRenderer::getState() {

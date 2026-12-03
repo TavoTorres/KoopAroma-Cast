@@ -15,6 +15,8 @@ struct DlnaMediaState {
   bool muted = false;
   uint64_t uriRevision = 0;
   uint64_t commandRevision = 0;
+  double seekTargetSec = -1.0;
+  uint64_t seekRevision = 0;
   double elapsedSec = 0.0;
   double durationSec = 0.0;
 };
@@ -42,9 +44,12 @@ class DlnaMediaRenderer {
   std::string buildDeviceDescriptionXml() const;
   std::string buildAvTransportScpdXml() const;
   std::string buildRenderingControlScpdXml() const;
+  std::string buildConnectionManagerScpdXml() const;
   std::string extractXmlTag(const std::string& xml, const std::string& tag) const;
   std::string decodeXmlEntities(const std::string& in) const;
+  std::string escapeXmlEntities(const std::string& in) const;
   std::string formatDlnaTime(double seconds) const;
+  double parseDlnaTime(const std::string& hhmmss) const;
 
   uint16_t upnpPort_ = 49152;
   mutable std::mutex ipMutex_;

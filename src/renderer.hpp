@@ -19,6 +19,8 @@ class VideoRenderer {
   void shutdown();
 
   bool uploadJpegFrame(const std::vector<uint8_t>& jpegBytes);
+  bool uploadRgbaFrame(int width, int height, const uint8_t* rgbaPixels, int pitch);
+  bool uploadRgb565Frame(int width, int height, const uint8_t* rgb565Pixels, int pitch);
   bool uploadYuvFrame(
       int width,
       int height,
@@ -34,10 +36,12 @@ class VideoRenderer {
       const std::string& localIp,
       const std::string& dlnaStatus,
       const std::string& dlnaUri,
-      uint32_t framesReceived);
+      uint32_t framesReceived,
+      int volume);
   void renderAudioOnly(
       const std::string& localIp,
       const std::string& mediaUrl,
+      const std::string& statusHint,
       double elapsedSec,
       double durationSec,
       int volume,
@@ -48,12 +52,17 @@ class VideoRenderer {
   void toggleRotation();
   void clearFrame();
   std::string aspectLabel() const;
+  std::string videoBackendLabel() const;
   int rotationDegrees() const { return rotationDeg_; }
+  bool supportsNv12() const { return supportsNv12_; }
+  bool supportsIyuv() const { return supportsIyuv_; }
+  bool supportsRgb565() const { return supportsRgb565_; }
 
  private:
   enum class FrameTextureKind {
     None,
     RgbaStreaming,
+    Rgb565Streaming,
     Yuv420p,
     Nv12,
   };
@@ -72,6 +81,9 @@ class VideoRenderer {
   SDL_Renderer* renderer_ = nullptr;
   SDL_Texture* frameTexture_ = nullptr;
   FrameTextureKind textureKind_ = FrameTextureKind::None;
+  bool supportsNv12_ = false;
+  bool supportsIyuv_ = false;
+  bool supportsRgb565_ = false;
 
   SDL_Texture* hudTexture_ = nullptr;
   int hudTexW_ = 0;
